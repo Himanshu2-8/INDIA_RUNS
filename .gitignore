@@ -1,0 +1,9 @@
+.venv
+# Ignore heavy data files
+*.jsonl
+*.csv
+*.json
+!sample_candidates.json # (Optional) Keep if it's a small template file
+
+# Ignore heavy Word documents (keep the spec if it's tiny, but usually best to avoid binary files)
+*.docx
