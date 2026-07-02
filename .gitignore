@@ -1,4 +1,7 @@
 .venv
+__pycache__/
+*.pyc
+sample_phase3_submission.csv
 # Ignore heavy data files
 *.jsonl
 *.csv
