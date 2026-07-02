@@ -9,6 +9,23 @@ Your task is to refactor `main.py` to execute the **Fast Online Matrix Ranker, F
 
 ---
 
+## 0. Environment & Repository Setup
+Before you write any code, you must set up your local environment to handle the large files and dependencies:
+
+1. **Pull the LFS artifacts:** We committed the 150MB+ embedding matrix using Git LFS. After cloning/pulling the repo, make sure to run:
+   ```bash
+   git lfs pull
+   ```
+   *(If you skip this, your `candidate_embeddings.npy` file will just be a tiny text pointer file and `numpy.load` will crash!)*
+2. **Setup the Virtual Environment:** Create a fresh virtual environment and install the updated requirements (which now includes `sentence-transformers` and `python-docx`):
+   ```bash
+   python -m venv .venv
+   # Activate your venv (e.g., .venv\Scripts\activate on Windows or source .venv/bin/activate on Mac/Linux)
+   pip install -r requirements.txt
+   ```
+
+---
+
 ## 1. Setup & Artifact Loading
 At the start of `main.py`, you need to load the offline artifacts into memory.
 * Load `candidate_ids.json` into a Python list.
