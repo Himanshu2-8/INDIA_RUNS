@@ -86,3 +86,31 @@ python generate_embeddings.py --input full_phase1_features.jsonl --out-matrix ca
 # Rank candidates against the JD and output Top 100 CSV
 python main.py --input candidates.jsonl --output team_baseline.csv
 ```
+
+---
+
+## Why This Approach?
+
+In real-world talent intelligence systems, processing hundreds of thousands of candidate profiles dynamically per search is computationally prohibitive—especially when utilizing deep learning models for semantic similarity. 
+
+We adopted a **Hybrid Sparse-Dense** methodology split across **Offline** and **Online** environments to solve this:
+1. **The Sparse Layer (Keyword Precision):** Ensures that specific, hard requirements (like knowing exactly what "Pinecone" or "FAISS" is) are strictly accounted for. Deep learning models sometimes group generic "AI" terms together; the sparse layer prevents this loss of specific precision.
+2. **The Dense Layer (Semantic Recall):** Understands the *context* of a candidate's background. If a JD asks for "RAG", and a candidate wrote "Retrieval-Augmented Generation", the semantic embeddings natively understand this match without needing exhaustive keyword dictionaries.
+3. **The Offline/Online Split:** By front-loading the heavy semantic vectorization into a pre-computed NumPy matrix, our actual ranking engine evaluates 100,000+ candidates in under a few seconds on a standard CPU.
+
+## What It Actually Does
+
+Beyond simply matching text to text, this engine acts as an automated, highly skeptical recruiter:
+* **Honeypot Detection:** It actively audits candidate timelines. If a profile claims 10 years of experience with a framework that was released 2 years ago, it is flagged as fraudulent and eliminated.
+* **Behavioral Reality Check:** A perfect candidate who hasn't logged into the platform in 6 months and ignores recruiter messages is mathematically penalized, ensuring the top results are actually *available and responsive* talent.
+* **Anti-Keyword Stuffing:** It weights where a skill is mentioned. A skill validated by 4 years of hands-on experience in a career description is scored drastically higher than a skill just dumped in a generic "skills" list.
+
+## Expected Results & Output
+
+When `main.py` is executed, the engine outputs a final `team_baseline.csv` containing the Top 100 candidates ranked by their Hybrid Composite Score. 
+
+Crucially, the system generates a **Deterministic Explanation** column (`reasoning`). Instead of calling an external LLM API (which is slow, costly, and prone to hallucinations), the engine constructs a mathematically verified explanation string citing the exact years of experience, matched systems, and response rates that justified the candidate's rank.
+
+## Conclusion
+
+This project successfully demonstrates how to build a production-grade, highly scalable candidate recommendation engine. By combining lightweight semantic vector search, deterministic keyword heuristics, and aggressive fraud/behavioral filtering, it bridges the gap between raw data processing and actionable HR intelligence—all while executing instantly within strictly constrained computational limits.
