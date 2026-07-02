@@ -4,6 +4,8 @@
 *.csv
 *.json
 !sample_candidates.json # (Optional) Keep if it's a small template file
+!candidate_ids.json
 
 # Ignore heavy Word documents (keep the spec if it's tiny, but usually best to avoid binary files)
 *.docx
+India_runs_data_and_ai_challenge
