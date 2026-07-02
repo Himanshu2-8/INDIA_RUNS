@@ -2,3 +2,4 @@ rapidfuzz
 numpy
 pandas
 sentence-transformers
+python-docx

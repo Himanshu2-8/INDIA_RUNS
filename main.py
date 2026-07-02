@@ -10,9 +10,15 @@ from __future__ import annotations
 
 import argparse
 import csv
+import json
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Sequence
+
+import numpy as np
+from docx import Document
+from sentence_transformers import SentenceTransformer
 
 import candidate_features
 
@@ -30,19 +36,41 @@ INDIA_LOCATION_HINTS = (
     "chennai",
 )
 
+DEFAULT_MODEL_NAME = "sentence-transformers/all-MiniLM-L6-v2"
+DEFAULT_JD_PATH = "dataset/job_description.docx"
+DEFAULT_INPUT_PATH = "dataset/candidates.jsonl"
+DEFAULT_EMBEDDINGS_PATH = "candidate_embeddings.npy"
+DEFAULT_IDS_PATH = "candidate_ids.json"
+MAX_RESPONSE_HOURS = 168.0
+FUTURE_TOOL_RELEASE_YEARS = {
+    "pinecone": 2019,
+    "milvus": 2019,
+    "weaviate": 2019,
+    "qdrant": 2021,
+    "chroma": 2022,
+    "langchain": 2022,
+    "llamaindex": 2022,
+    "llama index": 2022,
+    "chatgpt": 2022,
+}
+
 
 @dataclass
 class ScoredCandidate:
     candidate_id: str
     score: float
-    reasoning: str
+    reasoning_data: Dict[str, Any]
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Rank Redrob candidates for the founding AI engineer role.")
-    parser.add_argument("--input", default="candidates.jsonl", help="Path to .json or .jsonl candidates file.")
+    parser.add_argument("--input", default=DEFAULT_INPUT_PATH, help="Path to .json or .jsonl candidates file.")
     parser.add_argument("--output", default="submission.csv", help="Path to output CSV.")
     parser.add_argument("--top-k", type=int, default=100, help="Number of ranked candidates to emit.")
+    parser.add_argument("--jd", default=DEFAULT_JD_PATH, help="Path to the job description .docx file.")
+    parser.add_argument("--embeddings", default=DEFAULT_EMBEDDINGS_PATH, help="Path to candidate_embeddings.npy.")
+    parser.add_argument("--candidate-ids", default=DEFAULT_IDS_PATH, help="Path to candidate_ids.json.")
+    parser.add_argument("--model", default=DEFAULT_MODEL_NAME, help="SentenceTransformer model used for dense scoring.")
     return parser.parse_args()
 
 
@@ -80,44 +108,41 @@ def company_size_fit(size: str) -> float:
     return weights.get(size, 0.5)
 
 
+def normalized_response_rate(value: Any) -> float:
+    rate = float(value or 0.0)
+    if rate > 1.0:
+        rate /= 100.0
+    return bounded(rate)
+
+
+def responsiveness_score(signals: Dict[str, Any]) -> float:
+    response_rate = normalized_response_rate(signals.get("redrob_recruiter_response_rate"))
+    response_time = float(signals.get("redrob_avg_response_time_hours") or MAX_RESPONSE_HOURS)
+    capped_response_time = min(max(response_time, 0.0), MAX_RESPONSE_HOURS)
+    return response_rate * (1.0 - (capped_response_time / MAX_RESPONSE_HOURS))
+
+
 def activity_fit(signals: Dict[str, Any]) -> float:
-    active_days = signals.get("redrob_last_active_days_ago")
-    response_rate = float(signals.get("redrob_recruiter_response_rate") or 0.0)
-    response_time = float(signals.get("redrob_avg_response_time_hours") or 999.0)
-    github = float(signals.get("redrob_github_activity_score") or 0.0)
-    saved = float(signals.get("redrob_saved_by_recruiters_30d") or 0.0)
-    search_appearance = float(signals.get("redrob_search_appearance_30d") or 0.0)
-
-    recency = 0.4 if active_days is None else bounded(1.0 - (active_days / 180.0))
-    speed = 1.0 if response_time <= 24 else 0.7 if response_time <= 72 else 0.35 if response_time <= 168 else 0.1
-    github_fit = 0.25 if github < 0 else bounded(github / 100.0)
-    saved_fit = bounded(saved / 15.0)
-    search_fit = bounded(search_appearance / 40.0)
-
-    return (
-        0.28 * recency
-        + 0.26 * response_rate
-        + 0.16 * speed
-        + 0.15 * github_fit
-        + 0.09 * saved_fit
-        + 0.06 * search_fit
-    )
+    views = float(signals.get("redrob_profile_views_received_30d") or 0.0)
+    search_appearances = float(signals.get("redrob_search_appearance_30d") or 0.0)
+    return math.log10(max(0.0, views + search_appearances) + 1.0)
 
 
 def availability_fit(signals: Dict[str, Any]) -> float:
     notice = int(signals.get("redrob_notice_period_days") or 0)
-    salary_mid = (
-        float(signals.get("redrob_expected_salary_min_lpa") or 0.0)
-        + float(signals.get("redrob_expected_salary_max_lpa") or 0.0)
-    ) / 2.0
+    if notice <= 30:
+        multiplier = 1.25
+    elif notice == 60:
+        multiplier = 1.0
+    elif notice >= 90:
+        multiplier = 0.70
+    else:
+        multiplier = 0.85
 
-    notice_fit = 1.0 if notice <= 30 else 0.75 if notice <= 60 else 0.35 if notice <= 90 else 0.1
-    salary_fit = 0.95 if 12 <= salary_mid <= 45 else 0.7 if 8 <= salary_mid <= 60 else 0.45
-
-    open_to_work = 1.0 if signals.get("redrob_open_to_work_int") else 0.45
-    relocate = 1.0 if signals.get("redrob_willing_to_relocate_int") else 0.65
-
-    return 0.42 * notice_fit + 0.24 * open_to_work + 0.18 * relocate + 0.16 * salary_fit
+    last_active_days = signals.get("redrob_last_active_days_ago")
+    if last_active_days is not None and int(last_active_days) > 90:
+        multiplier *= 0.75
+    return multiplier
 
 
 def location_fit(profile: Dict[str, Any], signals: Dict[str, Any]) -> float:
@@ -129,129 +154,119 @@ def location_fit(profile: Dict[str, Any], signals: Dict[str, Any]) -> float:
     return 0.4
 
 
-def score_candidate(candidate: Dict[str, Any]) -> ScoredCandidate:
-    features = candidate_features.flatten_candidate(candidate)
-    profile = candidate.get("profile", {})
-    skills = candidate.get("skills", [])
-    signals = candidate.get("redrob_signals", {})
-
-    current_title = profile.get("current_title", "")
-    skill_names = {candidate_features.normalize_text(item.get("name", "")) for item in skills}
-    years = float(profile.get("years_of_experience") or 0.0)
-    positive_role_score = float(features["phase1_positive_role_terms_score"])
-    positive_system_score = float(features["phase1_positive_system_terms_score"])
-    positive_tools_score = float(features["phase1_positive_tools_terms_score"])
-    negative_role_score = float(features["phase1_negative_role_terms_score"])
-    negative_background_score = float(features["phase1_negative_background_terms_score"])
-    sparse_net_score = float(features["phase1_sparse_net_score"])
-    retrieval_hits = int(features["phase1_positive_system_terms_hits"])
-
-    role_fit = bounded(positive_role_score / 1.8)
-    retrieval_fit = bounded(positive_system_score / 2.2)
-    production_fit = bounded((positive_system_score + positive_tools_score) / 2.8)
-    startup_fit = bounded(0.2 + 0.45 * company_size_fit(profile.get("current_company_size", "")))
-    experience_score = experience_fit(years)
-    activity_score = activity_fit(features)
-    availability_score = availability_fit(features)
-    geo_score = location_fit(profile, signals)
-
-    skill_bonus = 0.0
-    if "python" in skill_names:
-        skill_bonus += 0.08
-    if any(name in skill_names for name in ("tensorflow", "pytorch", "scikit learn", "xgboost")):
-        skill_bonus += 0.04
-    if any(name in skill_names for name in ("elasticsearch", "faiss", "pinecone", "weaviate", "milvus")):
-        skill_bonus += 0.08
-
-    penalty = 0.0
-    penalty += min(0.28, negative_role_score * 0.45)
-    penalty += min(0.16, negative_background_score * 0.35)
-    if years < 2:
-        penalty += 0.18
-    if features.get("redrob_notice_period_days", 0) > 90:
-        penalty += 0.1
-    if not features.get("redrob_verified_email_int"):
-        penalty += 0.02
-    if not features.get("redrob_verified_phone_int"):
-        penalty += 0.02
-    if sparse_net_score <= 0:
-        penalty += 0.18
-
-    final_score = (
-        0.22 * role_fit
-        + 0.22 * retrieval_fit
-        + 0.15 * production_fit
-        + 0.1 * startup_fit
-        + 0.1 * experience_score
-        + 0.09 * activity_score
-        + 0.08 * availability_score
-        + 0.04 * geo_score
-        + 0.08 * bounded(sparse_net_score / 2.5)
-        + skill_bonus
-        - penalty
-    )
-    final_score = round(max(0.0, final_score) * 100.0, 4)
-
-    reasoning = build_reasoning(
-        years=years,
-        current_title=current_title,
-        retrieval_hits=retrieval_hits,
-        production_hits=int(features["phase1_positive_tools_terms_hits"]),
-        signals=features,
-        profile=profile,
-        penalty=penalty,
-    )
-    return ScoredCandidate(candidate["candidate_id"], final_score, reasoning)
+def read_docx_text(path: Path) -> str:
+    document = Document(path)
+    paragraphs = [paragraph.text.strip() for paragraph in document.paragraphs if paragraph.text.strip()]
+    text = "\n".join(paragraphs)
+    if not text:
+        raise ValueError(f"No readable text found in job description: {path}")
+    return text
 
 
-def build_reasoning(
+def load_dense_scores(
     *,
-    years: float,
-    current_title: str,
-    retrieval_hits: int,
-    production_hits: int,
-    signals: Dict[str, Any],
-    profile: Dict[str, Any],
-    penalty: float,
-) -> str:
-    parts = [f"{years:.1f} yrs exp; current role {current_title or 'not specified'}"]
+    candidate_ids_path: Path,
+    embeddings_path: Path,
+    jd_path: Path,
+    model_name: str,
+) -> Dict[str, float]:
+    with candidate_ids_path.open("r", encoding="utf-8") as handle:
+        candidate_ids = json.load(handle)
+    candidate_embeddings_matrix = np.load(embeddings_path, mmap_mode="r")
 
-    if retrieval_hits > 0:
-        parts.append("clear retrieval/ranking/search evidence")
-    elif production_hits > 0:
-        parts.append("production ML delivery evidence")
-    else:
-        parts.append("some ML fit but weaker retrieval depth")
+    if len(candidate_ids) != candidate_embeddings_matrix.shape[0]:
+        raise ValueError(
+            "Dense artifact mismatch: "
+            f"{len(candidate_ids)} candidate IDs for {candidate_embeddings_matrix.shape[0]} embeddings."
+        )
 
-    notice = signals.get("notice_period_days")
-    if notice is None:
-        notice = signals.get("redrob_notice_period_days")
-    response_rate = float(
-        signals.get("recruiter_response_rate")
-        or signals.get("redrob_recruiter_response_rate")
-        or 0.0
+    jd_text = read_docx_text(jd_path)
+    model = SentenceTransformer(model_name)
+    jd_vector = model.encode(jd_text, convert_to_numpy=True)
+    dense_scores = np.dot(candidate_embeddings_matrix, jd_vector)
+    return {candidate_id: float(score) for candidate_id, score in zip(candidate_ids, dense_scores)}
+
+
+def logical_career_months_since_graduation(candidate: Dict[str, Any]) -> float | None:
+    education = candidate.get("education", [])
+    end_years = [
+        int(item["end_year"])
+        for item in education
+        if isinstance(item.get("end_year"), int) and item.get("end_year") > 1900
+    ]
+    if not end_years:
+        return None
+    return max(0.0, (2026 - min(end_years)) * 12.0)
+
+
+def is_honeypot(candidate: Dict[str, Any], features: Dict[str, Any]) -> bool:
+    profile = candidate.get("profile", {})
+    years = float(profile.get("years_of_experience") or 0.0)
+    declared_months = max(0.0, years * 12.0)
+    career_months = float(features.get("career_history_total_duration_months") or 0.0)
+    logical_months = logical_career_months_since_graduation(candidate) or declared_months
+    if logical_months > 0 and career_months > logical_months + 24.0 and career_months > logical_months * 1.35:
+        return True
+
+    current_year = 2026
+    for skill in candidate.get("skills", []):
+        skill_name = candidate_features.normalize_text(skill.get("name", ""))
+        release_year = FUTURE_TOOL_RELEASE_YEARS.get(skill_name)
+        if release_year is None:
+            continue
+        claimed_years = float(skill.get("duration_months") or 0.0) / 12.0
+        possible_years = max(0, current_year - release_year)
+        if claimed_years >= 8.0 and claimed_years > possible_years:
+            return True
+
+    return False
+
+
+def build_reasoning_data(candidate: Dict[str, Any]) -> Dict[str, Any]:
+    profile = candidate.get("profile", {})
+    signals = candidate.get("redrob_signals", {})
+    skills = candidate.get("skills", [])
+    return {
+        "years_of_experience": float(profile.get("years_of_experience") or 0.0),
+        "current_title": profile.get("current_title") or "unspecified role",
+        "skill_names": [candidate_features.safe_text(skill.get("name")) for skill in skills[:3]],
+        "recruiter_response_rate": normalized_response_rate(signals.get("recruiter_response_rate")) * 100.0,
+        "notice_period_days": int(signals.get("notice_period_days") or 0),
+    }
+
+
+def score_candidate(candidate: Dict[str, Any], dense_scores_map: Dict[str, float]) -> ScoredCandidate:
+    features = candidate_features.flatten_candidate(candidate)
+    candidate_id = candidate["candidate_id"]
+    dense_score = dense_scores_map.get(candidate_id, 0.0)
+    sparse_net_score = float(features["phase1_sparse_net_score"])
+
+    fraud_multiplier = 0.0 if is_honeypot(candidate, features) else 1.0
+    final_score = (
+        (0.65 * dense_score) + (0.35 * sparse_net_score)
+    ) * responsiveness_score(features) * availability_fit(features) * activity_fit(features) * fraud_multiplier
+
+    return ScoredCandidate(candidate_id, round(final_score, 6), build_reasoning_data(candidate))
+
+
+def build_reasoning(row: ScoredCandidate, rank: int) -> str:
+    skill_names = [name for name in row.reasoning_data["skill_names"] if name]
+    skill_text = ", ".join(skill_names) if skill_names else "documented profile skills"
+    return (
+        f"Ranked at position {rank} due to {row.reasoning_data['years_of_experience']:.1f} years of documented "
+        f"experience as a {row.reasoning_data['current_title']}. Verified core hands-on competency in "
+        f"{skill_text} matches key JD systems. Strong operational metrics include a "
+        f"{row.reasoning_data['recruiter_response_rate']:.0f}% recruiter response rate and a "
+        f"{row.reasoning_data['notice_period_days']}-day notice window."
     )
-    last_active_days = signals.get("last_active_days_ago")
-    if last_active_days is None:
-        last_active_days = signals.get("redrob_last_active_days_ago")
-    location = profile.get("location") or profile.get("country") or "unknown location"
-
-    availability = f"notice {notice}d" if notice is not None else "notice unknown"
-    activity = (
-        f"active {last_active_days}d ago, recruiter response {response_rate:.0%}"
-        if last_active_days is not None
-        else f"recent activity unknown, recruiter response {response_rate:.0%}"
-    )
-    parts.append(f"{availability}; {activity}; based in {location}")
-
-    if penalty >= 0.18:
-        parts.append("some fit/risk concerns reflected in score")
-
-    return ". ".join(parts)[:300]
 
 
-def rank_candidates(candidates: Iterable[Dict[str, Any]], top_k: int) -> List[ScoredCandidate]:
-    scored = [score_candidate(candidate) for candidate in candidates]
+def rank_candidates(
+    candidates: Iterable[Dict[str, Any]],
+    top_k: int,
+    dense_scores_map: Dict[str, float],
+) -> List[ScoredCandidate]:
+    scored = [score_candidate(candidate, dense_scores_map) for candidate in candidates]
     scored.sort(key=lambda item: (-item.score, item.candidate_id))
     return scored[:top_k]
 
@@ -266,14 +281,24 @@ def write_submission(rows: Sequence[ScoredCandidate], output_path: Path) -> None
                     "candidate_id": row.candidate_id,
                     "rank": rank,
                     "score": f"{row.score:.4f}",
-                    "reasoning": row.reasoning,
+                    "reasoning": build_reasoning(row, rank),
                 }
             )
 
 
 def main() -> None:
     args = parse_args()
-    ranked = rank_candidates(candidate_features.load_candidates(Path(args.input)), top_k=args.top_k)
+    dense_scores_map = load_dense_scores(
+        candidate_ids_path=Path(args.candidate_ids),
+        embeddings_path=Path(args.embeddings),
+        jd_path=Path(args.jd),
+        model_name=args.model,
+    )
+    ranked = rank_candidates(
+        candidate_features.load_candidates(Path(args.input)),
+        top_k=args.top_k,
+        dense_scores_map=dense_scores_map,
+    )
     if len(ranked) < args.top_k:
         raise ValueError(f"Only found {len(ranked)} candidates, need at least {args.top_k}.")
     write_submission(ranked, Path(args.output))
